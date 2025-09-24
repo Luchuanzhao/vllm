@@ -16,7 +16,7 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
 
 class ExllamaLinearKernel(MPLinearKernel):
-    SUPPORTED_QUANT_TYPES = [scalar_types.uint4b8, scalar_types.uint8b128]
+    SUPPORTED_QUANT_TYPES = [scalar_types.uint4b8, scalar_types.uint8b128, scalar_types.uint4]
     # In theory supports `scalar_types.uint2b2, scalar_types.uint3b4` too but
     # currently untested so not added to the list
 
@@ -56,6 +56,7 @@ class ExllamaLinearKernel(MPLinearKernel):
     def process_weights_after_loading(self, layer: torch.nn.Module):
         c = self.config
 
+        device = getattr(layer, self.w_q_name).device
         # For Exllama, we need to set a zero-point tensor if there is not one
         if not c.zero_points:
             self.w_zp_name = "qzeros"
@@ -85,7 +86,12 @@ class ExllamaLinearKernel(MPLinearKernel):
                                                      packed_dim=1)
             setattr(layer, self.w_zp_name,
                     torch.nn.Parameter(zeros, requires_grad=False))
-
+        else:
+            def transform_w_zp(x):
+                permute_param_layout_(x, input_dim=0, output_dim=1)
+                return x.data.contiguous()
+            self._transform_param(layer, self.w_zp_name, transform_w_zp)
+            
         if c.has_g_idx:
 
             def transform_w_g_idx(x):
@@ -135,7 +141,7 @@ class ExllamaLinearKernel(MPLinearKernel):
 
         assert w_zp is not None, "Zero points are required by Exllama"
         assert w_g_idx is not None, "Group index is required by Exllama"
-        output = ops.gptq_gemm(x_2d, w_q, w_zp, w_s, w_g_idx, True,
+        output = ops.gptq_gemm(x_2d, w_q, w_zp, w_s, w_g_idx, True, False,
                                c.weight_type.size_bits)
 
         if bias is not None:

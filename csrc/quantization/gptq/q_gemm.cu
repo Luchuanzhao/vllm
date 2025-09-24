@@ -187,7 +187,8 @@ typedef void (*fp_gemm_half_q_half_gptq_kernel)(const half*, const uint32_t*,
                                                 const int, const int,
                                                 const int*);
 
-template <bool first_block, int m_count>
+template <bool first_block, int m_count, bool bias_one>
+__launch_bounds__(BLOCK_KN_SIZE)
 __global__ void gemm_half_q_half_gptq_4bit_kernel(
     const half* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
     const uint32_t* __restrict__ b_gptq_qzeros,
@@ -249,6 +250,8 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
   const half* a_ptr = &block_a[0][0];
   int a_stride = BLOCK_KN_SIZE;
 
+  constexpr int bias_value = bias_one ? 1 : 0;
+
   // Initial group
   int zeros[4];
   float scales[4];
@@ -256,10 +259,10 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
   half2 y1y16[4][2];
   b_gptq_qzeros_.item4(zeros, group, n);
   b_gptq_scales_.item4_f(scales, group, n);
-  dequant_4bit_8_prep_zero(zeros[0] + 1, z1z16[0], y1y16[0]);
-  dequant_4bit_8_prep_zero(zeros[1] + 1, z1z16[1], y1y16[1]);
-  dequant_4bit_8_prep_zero(zeros[2] + 1, z1z16[2], y1y16[2]);
-  dequant_4bit_8_prep_zero(zeros[3] + 1, z1z16[3], y1y16[3]);
+  dequant_4bit_8_prep_zero(zeros[0] + bias_value, z1z16[0], y1y16[0]);
+  dequant_4bit_8_prep_zero(zeros[1] + bias_value, z1z16[1], y1y16[1]);
+  dequant_4bit_8_prep_zero(zeros[2] + bias_value, z1z16[2], y1y16[2]);
+  dequant_4bit_8_prep_zero(zeros[3] + bias_value, z1z16[3], y1y16[3]);
 
   // Column result
   float block_c[m_count][4] = {};
@@ -272,10 +275,10 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
       nextgroup += groupsize;
       b_gptq_qzeros_.item4(zeros, group, n);
       b_gptq_scales_.item4_f(scales, group, n);
-      dequant_4bit_8_prep_zero(zeros[0] + 1, z1z16[0], y1y16[0]);
-      dequant_4bit_8_prep_zero(zeros[1] + 1, z1z16[1], y1y16[1]);
-      dequant_4bit_8_prep_zero(zeros[2] + 1, z1z16[2], y1y16[2]);
-      dequant_4bit_8_prep_zero(zeros[3] + 1, z1z16[3], y1y16[3]);
+      dequant_4bit_8_prep_zero(zeros[0] + bias_value, z1z16[0], y1y16[0]);
+      dequant_4bit_8_prep_zero(zeros[1] + bias_value, z1z16[1], y1y16[1]);
+      dequant_4bit_8_prep_zero(zeros[2] + bias_value, z1z16[2], y1y16[2]);
+      dequant_4bit_8_prep_zero(zeros[3] + bias_value, z1z16[3], y1y16[3]);
     }
 
 #pragma unroll
@@ -443,6 +446,7 @@ __global__ void gemm_half_q_half_gptq_2bit_kernel(
 }
 
 template <bool first_block, int m_count>
+__launch_bounds__(BLOCK_KN_SIZE)
 __global__ void gemm_half_q_half_gptq_3bit_kernel(
     const half* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
     const uint32_t* __restrict__ b_gptq_qzeros,
@@ -569,6 +573,7 @@ __global__ void gemm_half_q_half_gptq_3bit_kernel(
 }
 
 template <bool first_block, int m_count>
+__launch_bounds__(BLOCK_KN_SIZE)
 __global__ void gemm_half_q_half_gptq_8bit_kernel(
     const half* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
     const uint32_t* __restrict__ b_gptq_qzeros,
@@ -632,11 +637,11 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
 
   // Initial group
   int zeros[4];
-  half scales[4];
+  float scales[4];
   b_gptq_qzeros_.item4(zeros, group, n);
-  b_gptq_scales_.item4(scales, group, n);
+  b_gptq_scales_.item4_f(scales, group, n);
   // Column result
-  half block_c[m_count][4] = {};
+  float block_c[m_count][4] = {};
 
   // Dequantize and multiply
   int k = offset_k;
@@ -645,7 +650,7 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
       group++;
       nextgroup += groupsize;
       b_gptq_qzeros_.item4(zeros, group, n);
-      b_gptq_scales_.item4(scales, group, n);
+      b_gptq_scales_.item4_f(scales, group, n);
     }
 
 #pragma unroll
@@ -666,15 +671,16 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
       dequant_8bit_8(load_int4[0].w, load_int4[1].w, dq[3], size_n,
                      zeros[3] + 1);
 
+      #pragma unroll
       for (int m = 0; m < m_count; m++) {
-        block_c[m][0] =
-            dot22_8_h(dq[0], a_ptr + m * a_stride, block_c[m][0], scales[0]);
-        block_c[m][1] =
-            dot22_8_h(dq[1], a_ptr + m * a_stride, block_c[m][1], scales[1]);
-        block_c[m][2] =
-            dot22_8_h(dq[2], a_ptr + m * a_stride, block_c[m][2], scales[2]);
-        block_c[m][3] =
-            dot22_8_h(dq[3], a_ptr + m * a_stride, block_c[m][3], scales[3]);
+        block_c[m][0] = fma(dot22_8_f(dq[0], a_ptr + m * a_stride), scales[0],
+                            block_c[m][0]);
+        block_c[m][1] = fma(dot22_8_f(dq[1], a_ptr + m * a_stride), scales[1],
+                            block_c[m][1]);
+        block_c[m][2] = fma(dot22_8_f(dq[2], a_ptr + m * a_stride), scales[2],
+                            block_c[m][2]);
+        block_c[m][3] = fma(dot22_8_f(dq[3], a_ptr + m * a_stride), scales[3],
+                            block_c[m][3]);
       }
       a_ptr += 8;
     }
@@ -683,21 +689,27 @@ __global__ void gemm_half_q_half_gptq_8bit_kernel(
 
   for (int m = 0; m < m_count; m++) {
     half2* out = (half2*)c_.item_ptr(offset_m + m, n);
-    half2 result01 = __halves2half2(block_c[m][0], block_c[m][1]);
-    half2 result23 = __halves2half2(block_c[m][2], block_c[m][3]);
+    half2 result01 = __halves2half2(__float2half_rn(block_c[m][0]),
+                                    __float2half_rn(block_c[m][1]));
+    half2 result23 = __halves2half2(__float2half_rn(block_c[m][2]),
+                                    __float2half_rn(block_c[m][3]));
     atomicAdd(out, result01);
     atomicAdd(out + 1, result23);
   }
 }
 
 fp_gemm_half_q_half_gptq_kernel pick_gemm_half_q_half_gptq_kernel(
-    bool first_block, const int m_count, const int bit) {
+    bool first_block, const int m_count, bool bias_one, const int bit) {
 #define SELECT_KERNEL(M_COUNT)                                             \
   if (m_count == M_COUNT) {                                                \
     if (bit == 2) return gemm_half_q_half_gptq_2bit_kernel<true, M_COUNT>; \
     if (bit == 3) return gemm_half_q_half_gptq_3bit_kernel<true, M_COUNT>; \
-    if (bit == 4) return gemm_half_q_half_gptq_4bit_kernel<true, M_COUNT>; \
     if (bit == 8) return gemm_half_q_half_gptq_8bit_kernel<true, M_COUNT>; \
+    if (bit == 4)                                                          \
+      if (bias_one)                                                        \
+        return gemm_half_q_half_gptq_4bit_kernel<true, M_COUNT, true>;     \
+      else                                                                 \
+        return gemm_half_q_half_gptq_4bit_kernel<true, M_COUNT, false>;    \
   }
 #if BLOCK_M_SIZE_MAX >= 1
   SELECT_KERNEL(1);
@@ -730,7 +742,8 @@ void gemm_half_q_half_cuda_part(const half* a, const uint32_t* b_q_weight,
                                 const uint32_t* b_gptq_qzeros,
                                 const half* b_gptq_scales, const int* b_q_perm,
                                 half* c, int size_m, int size_n, int size_k,
-                                int m_count, int groups, int bit) {
+                                int m_count, int groups, bool bias_one,
+                                int bit) {
   dim3 blockDim, gridDim;
   blockDim.x = BLOCK_KN_SIZE;
   blockDim.y = 1;
@@ -740,7 +753,7 @@ void gemm_half_q_half_cuda_part(const half* a, const uint32_t* b_q_weight,
   gridDim.z = DIVIDE(size_k, BLOCK_KN_SIZE);
 
   fp_gemm_half_q_half_gptq_kernel kernel =
-      pick_gemm_half_q_half_gptq_kernel(true, m_count, bit);
+      pick_gemm_half_q_half_gptq_kernel(true, m_count, bias_one, bit);
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   kernel<<<gridDim, blockDim, 0, stream>>>(a, b_q_weight, b_gptq_qzeros,
@@ -845,6 +858,7 @@ __global__ void reconstruct_exllama_8bit_kernel(
   }
 }
 
+template <bool bias_one>
 __global__ void reconstruct_exllama_4bit_kernel(
     const uint32_t* __restrict__ b_q_weight, const int* __restrict__ b_q_perm,
     const uint32_t* __restrict__ b_gptq_qzeros,
@@ -881,6 +895,8 @@ __global__ void reconstruct_exllama_4bit_kernel(
 
   const uint32_t* b_ptr = b_q_weight + qk * size_n + n;
 
+  constexpr int bias_value = bias_one ? 1 : 0;
+
   // Initial zeros/scale
   int zeros[4];
   half2 scales[4];
@@ -888,10 +904,10 @@ __global__ void reconstruct_exllama_4bit_kernel(
   half2 y1y16[4][2];
   b_gptq_qzeros_.item4(zeros, group, n);
   b_gptq_scales_.item4_h2(scales, group, n);
-  dequant_4bit_8_prep_zero(zeros[0] + 1, z1z16[0], y1y16[0]);
-  dequant_4bit_8_prep_zero(zeros[1] + 1, z1z16[1], y1y16[1]);
-  dequant_4bit_8_prep_zero(zeros[2] + 1, z1z16[2], y1y16[2]);
-  dequant_4bit_8_prep_zero(zeros[3] + 1, z1z16[3], y1y16[3]);
+  dequant_4bit_8_prep_zero(zeros[0] + bias_value, z1z16[0], y1y16[0]);
+  dequant_4bit_8_prep_zero(zeros[1] + bias_value, z1z16[1], y1y16[1]);
+  dequant_4bit_8_prep_zero(zeros[2] + bias_value, z1z16[2], y1y16[2]);
+  dequant_4bit_8_prep_zero(zeros[3] + bias_value, z1z16[3], y1y16[3]);
 
   __syncthreads();
 
@@ -904,10 +920,10 @@ __global__ void reconstruct_exllama_4bit_kernel(
       nextgroup += groupsize;
       b_gptq_qzeros_.item4(zeros, group, n);
       b_gptq_scales_.item4_h2(scales, group, n);
-      dequant_4bit_8_prep_zero(zeros[0] + 1, z1z16[0], y1y16[0]);
-      dequant_4bit_8_prep_zero(zeros[1] + 1, z1z16[1], y1y16[1]);
-      dequant_4bit_8_prep_zero(zeros[2] + 1, z1z16[2], y1y16[2]);
-      dequant_4bit_8_prep_zero(zeros[3] + 1, z1z16[3], y1y16[3]);
+      dequant_4bit_8_prep_zero(zeros[0] + bias_value, z1z16[0], y1y16[0]);
+      dequant_4bit_8_prep_zero(zeros[1] + bias_value, z1z16[1], y1y16[1]);
+      dequant_4bit_8_prep_zero(zeros[2] + bias_value, z1z16[2], y1y16[2]);
+      dequant_4bit_8_prep_zero(zeros[3] + bias_value, z1z16[3], y1y16[3]);
     }
 
     for (int p = 0; p < 4; p++) {
@@ -1143,20 +1159,23 @@ void reconstruct_exllama(const uint32_t* b_q_weight,
                          const uint32_t* b_gptq_qzeros,
                          const half* b_gptq_scales, const int* b_q_perm,
                          half* out, int height, int width, int groups,
-                         int bit) {
+                         bool bias_one, int bit) {
   dim3 blockDim, gridDim;
   blockDim.x = BLOCK_KN_SIZE;
   blockDim.y = 1;
   gridDim.y = DIVIDE(height, BLOCK_KN_SIZE);
   gridDim.x = DIVIDE(width, BLOCK_KN_SIZE);
 
-  auto reconstruct_exllama_kernel = reconstruct_exllama_4bit_kernel;
+  auto reconstruct_exllama_kernel = reconstruct_exllama_8bit_kernel;
   if (bit == 2) {
     reconstruct_exllama_kernel = reconstruct_exllama_2bit_kernel;
   } else if (bit == 3) {
     reconstruct_exllama_kernel = reconstruct_exllama_3bit_kernel;
-  } else if (bit == 8) {
-    reconstruct_exllama_kernel = reconstruct_exllama_8bit_kernel;
+  } else if (bit == 4) {
+    if (bias_one)
+      reconstruct_exllama_kernel = reconstruct_exllama_4bit_kernel<true>;
+    else
+      reconstruct_exllama_kernel = reconstruct_exllama_4bit_kernel<false>;
   }
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -1206,7 +1225,6 @@ __global__ void gemm_half_q_half_alt_4bit_kernel(
   int k = 0;
   int z_w = w / 8;
   int z_mod = (w % 8) * 4;
-  half2 res2;
   half res[BLOCK_M_SIZE_MAX] = {};
 
   unsigned int tmp;
@@ -1231,12 +1249,7 @@ __global__ void gemm_half_q_half_alt_4bit_kernel(
       zeros_tmp[tmp_k] = zero;
     }
     for (int m = 0; m < b_end; m++) {
-#ifndef USE_ROCM
-      res2 = {};
-#else
-      res2.x = __half_as_ushort(__float2half(0));
-      res2.y = __half_as_ushort(__float2half(0));
-#endif
+      half2 res2{};
       res2 = __hfma2(
           __hfma2(deq2[(tmp >> 0) & 0xff][off], scales_tmp[0], zeros_tmp[0]),
           blockvec[m][k + 0], res2);
@@ -1249,12 +1262,7 @@ __global__ void gemm_half_q_half_alt_4bit_kernel(
       res2 = __hfma2(
           __hfma2(deq2[(tmp >> 24) & 0xff][off], scales_tmp[3], zeros_tmp[3]),
           blockvec[m][k + 3], res2);
-#ifndef USE_ROCM
       res[m] = __hadd(res[m], __hadd(res2.x, res2.y));
-#else
-      res[m] = __hadd(
-          res[m], __hadd(__ushort_as_half(res2.x), __ushort_as_half(res2.y)));
-#endif
     }
     i += width;
     k += 4;
@@ -1297,7 +1305,6 @@ __global__ void gemm_half_q_half_alt_8bit_kernel(
   int k = 0;
   int z_w = w / 4;
   int z_mod = (w % 4) * 8;
-  half2 res2;
   half res[BLOCK_M_SIZE_MAX] = {};
 
   unsigned int tmp;
@@ -1322,12 +1329,7 @@ __global__ void gemm_half_q_half_alt_8bit_kernel(
       zeros_tmp[tmp_k] = zero;
     }
     for (int m = 0; m < b_end; m++) {
-#ifndef USE_ROCM
-      res2 = {};
-#else
-      res2.x = __half_as_ushort(__float2half(0));
-      res2.y = __half_as_ushort(__float2half(0));
-#endif
+      half2 res2{};
       half2 v12 = __halves2half2(__int2half_rn(tmp & 0xFF),
                                  __int2half_rn((tmp >> 8) & 0xFF));
       res2 = __hfma2(__hfma2(v12, scales_tmp[0], zeros_tmp[0]),
@@ -1336,12 +1338,7 @@ __global__ void gemm_half_q_half_alt_8bit_kernel(
                                  __int2half_rn((tmp >> 24) & 0xFF));
       res2 = __hfma2(__hfma2(v34, scales_tmp[1], zeros_tmp[1]),
                      blockvec[m][k + 1], res2);
-#ifndef USE_ROCM
       res[m] = __hadd(res[m], __hadd(res2.x, res2.y));
-#else
-      res[m] = __hadd(
-          res[m], __hadd(__ushort_as_half(res2.x), __ushort_as_half(res2.y)));
-#endif
     }
     i += width;
     k += 2;
@@ -1484,7 +1481,8 @@ void gemm_half_q_half_cuda(cublasHandle_t cublas_handle, const half* a,
                            const uint32_t* b_gptq_qzeros,
                            const half* b_gptq_scales, const int* b_g_idx,
                            half* c, half* temp_dq, int size_m, int size_n,
-                           int size_k, int groups, bool use_exllama, int bit) {
+                           int size_k, int groups, bool use_exllama,
+                           bool bias_one, int bit) {
   bool use_reconstruct;
   if (use_exllama) {
     use_reconstruct = ((bit == 8 && size_m > MAX_Q_GEMM_ROWS_8BIT) ||
@@ -1498,7 +1496,7 @@ void gemm_half_q_half_cuda(cublasHandle_t cublas_handle, const half* a,
     // Reconstruct FP16 matrix, then cuBLAS
     if (use_exllama) {
       reconstruct_exllama(b_q_weight, b_gptq_qzeros, b_gptq_scales, b_g_idx,
-                          temp_dq, size_k, size_n, groups, bit);
+                          temp_dq, size_k, size_n, groups, bias_one, bit);
     } else {
       reconstruct_gptq(b_q_weight, b_gptq_qzeros, b_gptq_scales, b_g_idx,
                        temp_dq, size_k, size_n, groups, bit);
@@ -1517,14 +1515,15 @@ void gemm_half_q_half_cuda(cublasHandle_t cublas_handle, const half* a,
     if (max_chunks) {
       gemm_half_q_half_cuda_part(a, b_q_weight, b_gptq_qzeros, b_gptq_scales,
                                  b_g_idx, c, last_chunk, size_n, size_k,
-                                 BLOCK_M_SIZE_MAX, groups, bit);
+                                 BLOCK_M_SIZE_MAX, groups, bias_one, bit);
     }
 
     if (last_chunk_size) {
       gemm_half_q_half_cuda_part(a + last_chunk * size_k, b_q_weight,
                                  b_gptq_qzeros, b_gptq_scales, b_g_idx,
                                  c + last_chunk * size_n, last_chunk_size,
-                                 size_n, size_k, last_chunk_size, groups, bit);
+                                 size_n, size_k, last_chunk_size, groups,
+                                 bias_one, bit);
     }
   } else {
     gemm_half_q_half_alt(a, b_q_weight, b_gptq_qzeros, b_gptq_scales, b_g_idx,
@@ -1809,31 +1808,88 @@ void shuffle_exllama_weight(uint32_t* q_weight, int* q_perm, int height,
   shuffle_kernel<<<gridDim, blockDim, 0, stream>>>(q_weight, height, width);
 }
 
+__global__ void shuffle_awq_qweight_kernel(uint32_t *q_weight, uint32_t *q_tmp,
+                                           int size_k, int size_n)
+{
+  int awq_k = blockIdx.x * 8; /* unpack_k */
+  int awq_stride = size_n / 8;
+  uint32_t *q_block_weight = q_weight + awq_k*awq_stride;
+  uint32_t *q_block_tmp = q_tmp + awq_k*awq_stride;
+
+  for (auto gptq_n = threadIdx.x; gptq_n < size_n; gptq_n += blockDim.x) {
+    uint32_t w = q_block_weight[gptq_n];
+    shuffle_4bit_8(&w, 0);
+    shuffle_4bit_8(&w, 0);
+    q_block_tmp[gptq_n] = w;
+  }
+
+  __syncthreads();
+
+  for (auto gptq_n = threadIdx.x; gptq_n < size_n; gptq_n += blockDim.x) {
+    uint32_t w = 0;
+    int awq_n = gptq_n / 8;
+    int awq_bf = (gptq_n % 8) * 4;
+    w |= ((q_block_tmp[0*awq_stride + awq_n] >> awq_bf) & 0xF) << 0;
+    w |= ((q_block_tmp[1*awq_stride + awq_n] >> awq_bf) & 0xF) << 4;
+    w |= ((q_block_tmp[2*awq_stride + awq_n] >> awq_bf) & 0xF) << 8;
+    w |= ((q_block_tmp[3*awq_stride + awq_n] >> awq_bf) & 0xF) << 12;
+    w |= ((q_block_tmp[4*awq_stride + awq_n] >> awq_bf) & 0xF) << 16;
+    w |= ((q_block_tmp[5*awq_stride + awq_n] >> awq_bf) & 0xF) << 20;
+    w |= ((q_block_tmp[6*awq_stride + awq_n] >> awq_bf) & 0xF) << 24;
+    w |= ((q_block_tmp[7*awq_stride + awq_n] >> awq_bf) & 0xF) << 28;
+    shuffle_4bit_8(&w, 0);
+    q_block_weight[gptq_n] = w;
+  }
+}
+
+void shuffle_awq_qweight_launch(uint32_t *q_weight, uint32_t *q_tmp,
+                                int height, int width)
+{
+  dim3 blockDim, gridDim;
+  blockDim.x = THREADS_X;
+  blockDim.y = 1;
+  gridDim.x = height / 8;
+  gridDim.y = 1;
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  shuffle_awq_qweight_kernel<<<gridDim, blockDim, 0, stream>>>(
+      q_weight, q_tmp,height, width);
+}
+
+
 }  // namespace gptq
 }  // namespace vllm
 
 torch::Tensor gptq_gemm(torch::Tensor a, torch::Tensor b_q_weight,
                         torch::Tensor b_gptq_qzeros,
                         torch::Tensor b_gptq_scales, torch::Tensor b_g_idx,
-                        bool use_exllama, int64_t bit) {
+                        bool use_exllama, bool bias_one, int64_t bit) {
   const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
   auto options = torch::TensorOptions().dtype(a.dtype()).device(a.device());
   at::Tensor c = torch::empty({a.size(0), b_q_weight.size(1)}, options);
   at::Tensor temp_dq = torch::empty(
       {b_q_weight.size(0) * 32 / bit, b_q_weight.size(1)}, options);
 
+  if (!bias_one) {
+    // GPTQ checkpoint format should call this function with bias_one=true
+    // and AWQ should be false
+    TORCH_CHECK(use_exllama, "GPTQ ALT kernel don't support AWQ check-point"
+                             "format, use exllama kernel instead");
+    TORCH_CHECK(bit == 4, "Only support 4-bit quantize of AWQ");
+  }
+
   vllm::gptq::gemm_half_q_half_cuda(
       at::cuda::getCurrentCUDABlasHandle(), (const half*)a.data_ptr(),
       (const uint32_t*)b_q_weight.data_ptr(),
       (const uint32_t*)b_gptq_qzeros.data_ptr(),
       (const half*)b_gptq_scales.data_ptr(),
-      b_g_idx.device().is_meta() ? NULL : (const int*)b_g_idx.data_ptr(),
+      b_g_idx.device().is_meta() || b_g_idx.numel() == 0
+        ? NULL : (const int*)b_g_idx.data_ptr(),
       (half*)c.data_ptr(), (half*)temp_dq.data_ptr(),
       c.size(0),              // m
       c.size(1),              // n
       a.size(1),              // k
       b_gptq_qzeros.size(0),  // group number
-      use_exllama, bit);
+      use_exllama, bias_one, bit);
   return c;
 }
 
@@ -1845,4 +1901,20 @@ void gptq_shuffle(torch::Tensor q_weight, torch::Tensor q_perm, int64_t bit) {
           ? NULL
           : (int*)q_perm.data_ptr(),
       q_weight.size(0) * 32 / bit, q_weight.size(1), bit);
+}
+
+void gptq_shuffle_awq_qweight(torch::Tensor q_weight, int64_t bit) {
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(q_weight));
+  TORCH_CHECK(q_weight.is_contiguous());
+  TORCH_CHECK(q_weight.size(0) % 8 == 0);
+  TORCH_CHECK(bit == 4, "Only support Int4");
+
+  auto options = torch::TensorOptions().dtype(q_weight.dtype())
+                                       .device(q_weight.device());
+  at::Tensor q_tmp = torch::empty(q_weight.sizes(), options);
+
+  vllm::gptq::shuffle_awq_qweight_launch((uint32_t*)q_weight.data_ptr(),
+                                         (uint32_t*)q_tmp.data_ptr(),
+                                         q_weight.size(0),
+                                         q_weight.size(1) * 8);
 }
